@@ -364,6 +364,139 @@ def validate_package(raw, descriptor, actor_id):
     return descriptor
 
 
+def validate_editorial(raw, original, editorial, actor_id, *, allow_original=False):
+    """Validate text-only changes against the exact published package."""
+    validate_package(raw, original, actor_id)
+    require(isinstance(editorial, dict) and set(editorial) == {
+        "schema_version", "kind", "repository", "game_id", "package_id",
+        "package_version", "submitter", "base_archive_sha256",
+        "package_description", "function_descriptions",
+    }, "invalid editorial descriptor")
+    require(type(editorial["schema_version"]) is int and editorial["schema_version"] == 1, "invalid editorial version")
+    require(editorial["kind"] == "editorial" and editorial["repository"] == REPOSITORY, "invalid editorial channel")
+    require(account(editorial["submitter"]) == str(actor_id), "editorial actor does not match submitter")
+    require(
+        (editorial["game_id"], editorial["package_id"], editorial["package_version"])
+        == (original["game_id"], original["package_id"], original["package_version"])
+        and editorial["base_archive_sha256"] == original["archive_sha256"],
+        "editorial target does not match the published archive",
+    )
+    description = editorial["package_description"]
+    require(description is None or isinstance(description, str) and len(description.encode("utf-8")) <= 120000,
+            "invalid editorial package description")
+    functions = editorial["function_descriptions"]
+    require(isinstance(functions, list) and len(functions) <= 10000, "invalid editorial Function descriptions")
+    changed = False
+    with ZipFile(BytesIO(raw)) as archive:
+        manifest = load_json(archive.read("manifest.json"))
+        checksums = load_json(archive.read("checksums.json"))
+        if description is not None and description != manifest["description"]:
+            changed = True
+        seen = set()
+        for item in functions:
+            require(isinstance(item, dict) and set(item) == {"function_id", "revision", "description"},
+                    "invalid editorial Function description")
+            function_id = item["function_id"]
+            require(
+                isinstance(function_id, str) and function_id and len(function_id) <= 255
+                and function_id not in {".", ".."} and not any(char in function_id for char in "/\\:")
+                and function_id.casefold() not in seen,
+                "invalid or duplicate editorial Function identity",
+            )
+            seen.add(function_id.casefold())
+            require(type(item["revision"]) is int and item["revision"] >= 1, "invalid editorial Function revision")
+            require(isinstance(item["description"], str) and len(item["description"].encode("utf-8")) <= 120000,
+                    "invalid editorial Function text")
+            path = f"content/functions/{original['game_id']}/{function_id}.json"
+            require(path in checksums and archive.getinfo(path).file_size <= MAX_JSON,
+                    "editorial Function is missing from the published archive")
+            function = load_json(archive.read(path))
+            require(
+                isinstance(function, dict) and function.get("function_id") == function_id
+                and function.get("game_id") == original["game_id"]
+                and type(function.get("revision")) is int and function["revision"] == item["revision"]
+                and function.get("saved") is True and account(function.get("creator_account")) == str(actor_id),
+                "editorial Function identity, revision or creator does not match",
+            )
+            if item["description"] != function.get("description", ""):
+                changed = True
+    require(changed or allow_original, "editorial submission has no changes")
+    return editorial
+
+
+def tree_entries(api, root, commit):
+    tree_sha = api.request("GET", f"{root}/git/commits/{commit}")["tree"]["sha"]
+    require(isinstance(tree_sha, str) and re.fullmatch(r"[0-9a-f]{40}", tree_sha), "invalid tree")
+    tree = api.request("GET", f"{root}/git/trees/{tree_sha}?recursive=1")
+    require(tree.get("truncated") is False and isinstance(tree.get("tree"), list), "catalog tree truncated or invalid")
+    entries = {}
+    for item in tree["tree"]:
+        require(isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"] not in entries, "invalid tree entry")
+        entries[item["path"]] = item
+    return entries
+
+
+def tree_blob(api, root, entries, path, limit):
+    item = entries.get(path)
+    require(isinstance(item, dict) and item.get("mode") == "100644" and item.get("type") == "blob", "expected regular blob is missing")
+    sha = item.get("sha")
+    require(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha), "invalid blob identity")
+    raw = api.request("GET", f"{root}/git/blobs/{sha}", raw=True)
+    require(isinstance(raw, bytes) and len(raw) <= limit, "blob exceeds limit")
+    return raw
+
+
+def editorial_snapshot(editorial):
+    return (
+        editorial["package_description"],
+        {item["function_id"]: (item["revision"], item["description"]) for item in editorial["function_descriptions"]},
+    )
+
+
+def validate_editorial_pr(api, root, repo, pr, head, actor, files):
+    path = files[0]["filename"]
+    match = re.fullmatch(
+        r"(games/[0-9a-f]{64}/publishers/([1-9][0-9]{0,19})/packages/[0-9a-f]{64}/"
+        r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))/editorial/([0-9]{4})\.json",
+        path,
+    )
+    require(match is not None and match[2] == str(actor), "invalid editorial path or publisher")
+    prefix, sequence = match[1], int(match[3])
+    require(sequence > 0, "invalid editorial sequence")
+    head_entries = tree_entries(api, root, head)
+    editorial_raw = tree_blob(api, root, head_entries, path, MAX_JSON)
+    editorial = load_json(editorial_raw)
+
+    ref = api.request("GET", f"{root}/git/ref/heads/{quote(repo['default_branch'], safe='')}")
+    base = ref["object"]
+    require(base.get("type") == "commit" and isinstance(base.get("sha"), str)
+            and re.fullmatch(r"[0-9a-f]{40}", base["sha"]), "invalid catalog head")
+    entries = tree_entries(api, root, base["sha"])
+    original = load_json(tree_blob(api, root, entries, prefix + "/submission.json", MAX_JSON))
+    raw = tree_blob(api, root, entries, prefix + "/package.botstudio.zip", MAX_ARCHIVE)
+    require(original.get("metadata_path") == prefix + "/submission.json", "original package path mismatch")
+    directory = prefix + "/editorial/"
+    paths = sorted(name for name in entries if name.startswith(directory))
+    require(len(paths) <= 9999 and paths == [f"{directory}{number:04d}.json" for number in range(1, len(paths) + 1)],
+            "editorial history is invalid")
+    if pr["state"] == "open":
+        require(sequence == len(paths) + 1, "editorial history changed; refresh and resolve the conflict")
+    else:
+        require(sequence <= len(paths), "merged editorial record is missing")
+    validate_editorial(raw, original, editorial, actor, allow_original=sequence > 1)
+    registry, _ = read_registry(api, int(repo["id"]))
+    require(any(game["id"] == original["game_id"] for game in registry["games"]), "unregistered Game ID")
+    if sequence > 1:
+        previous = load_json(tree_blob(api, root, entries, f"{directory}{sequence - 1:04d}.json", MAX_JSON))
+        validate_editorial(raw, original, previous, actor, allow_original=True)
+        require(editorial_snapshot(previous) != editorial_snapshot(editorial), "editorial submission has no changes")
+    if pr["state"] != "open":
+        require(tree_blob(api, root, entries, path, MAX_JSON) == editorial_raw, "merged editorial bytes differ")
+    fresh = api.request("GET", f"{root}/pulls/{pr['number']}")
+    require(fresh["head"]["sha"] == head and fresh["user"]["id"] == actor and fresh["state"] == pr["state"], "PR changed during validation")
+    return pr, {"editorial": editorial, "path": path}, editorial_raw
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, file, code, message, headers, url):
         return None
@@ -425,6 +558,9 @@ def validate_pr(api, number, repository_id, *, allow_merged=False):
     head = pr["head"]["sha"]
     require(isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head), "invalid PR head")
     files = api.request("GET", f"{root}/pulls/{number}/files?per_page=3")
+    if pr["changed_files"] == 1 and isinstance(files, list) and len(files) == 1:
+        require(files[0].get("status") == "added", "existing files cannot be changed")
+        return validate_editorial_pr(api, root, repo, {**pr, "number": number}, head, actor, files)
     require(pr["changed_files"] == 2 and isinstance(files, list) and len(files) == 2, "PR must add exactly two files")
     require(all(item["status"] == "added" for item in files), "existing files cannot be changed")
     names = {item["filename"] for item in files}
@@ -507,6 +643,21 @@ def release_presentation(raw, publication):
 
 def publish(api, number, repository_id):
     pr, descriptor, raw = validate_pr(api, number, repository_id, allow_merged=True)
+    if "editorial" in descriptor:
+        root = f"/repositories/{repository_id}"
+        if not pr.get("merged"):
+            result = api.request("PUT", f"{root}/pulls/{number}/merge", {
+                "sha": pr["head"]["sha"], "merge_method": "merge",
+                "commit_title": f"Accept catalog editorial #{number}",
+            })
+            require(result.get("merged") is True, "GitHub did not merge the validated head")
+            merged = result["sha"]
+        else:
+            merged = pr["merge_commit_sha"]
+        require(isinstance(merged, str) and re.fullmatch(r"[0-9a-f]{40}", merged), "invalid merge commit")
+        merged_entries = tree_entries(api, root, merged)
+        require(tree_blob(api, root, merged_entries, descriptor["path"], MAX_JSON) == raw, "merged editorial bytes differ")
+        return
     title, body = release_presentation(raw, {
         "schema_version": 1, "pull_request": number, "head": pr["head"]["sha"],
         "submitter": descriptor["submitter"], "archive_sha256": descriptor["archive_sha256"],
