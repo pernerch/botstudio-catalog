@@ -1,0 +1,16 @@
+{
+  "base_archive_sha256": "84a85c02a1034beeaf98b3e585cd5bb90a2c663ccdd7d38cc45d41e5a4991e25",
+  "function_descriptions": [],
+  "game_id": "whiteout_survival",
+  "kind": "editorial",
+  "package_description": "Home to Main Screen, just a tasks incudes Home Helper Function\n\nBotStudio editorial test.",
+  "package_id": "function-cdcbe93227561123731ddaad59de9fb3",
+  "package_version": "1.0.4",
+  "repository": "pernerch/botstudio-catalog",
+  "schema_version": 1,
+  "submitter": {
+    "account_id": "120588088",
+    "login": "pernerch",
+    "provider": "github"
+  }
+}
