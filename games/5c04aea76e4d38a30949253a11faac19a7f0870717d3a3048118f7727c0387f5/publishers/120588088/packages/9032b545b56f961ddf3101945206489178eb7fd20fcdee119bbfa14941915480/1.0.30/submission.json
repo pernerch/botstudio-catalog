@@ -1,0 +1,17 @@
+{
+  "archive_path": "games/5c04aea76e4d38a30949253a11faac19a7f0870717d3a3048118f7727c0387f5/publishers/120588088/packages/9032b545b56f961ddf3101945206489178eb7fd20fcdee119bbfa14941915480/1.0.30/package.botstudio.zip",
+  "archive_sha256": "cd1ed1de00ab50772f6fb65f5bf6c77ecff8ba1a1438f96417be59576e3a6394",
+  "archive_size": 11317129,
+  "fork_of": null,
+  "game_id": "whiteout_survival",
+  "metadata_path": "games/5c04aea76e4d38a30949253a11faac19a7f0870717d3a3048118f7727c0387f5/publishers/120588088/packages/9032b545b56f961ddf3101945206489178eb7fd20fcdee119bbfa14941915480/1.0.30/submission.json",
+  "package_id": "function-b271cce80ec4b079f199d802f5fcfb80",
+  "package_version": "1.0.30",
+  "repository": "pernerch/botstudio-catalog",
+  "schema_version": 1,
+  "submitter": {
+    "account_id": "120588088",
+    "login": "pernerch",
+    "provider": "github"
+  }
+}
